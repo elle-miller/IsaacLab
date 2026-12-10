@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 class TactileSensor(SensorBase):
     """Hydroelastic tactile sensor wrapping :class:`newton.sensors.SensorTactile`.
 
-    Measures normal skin deformation [m] at a configured set of taxels on compliant hydroelastic
+    Measures normal surface deformation [m] at a configured set of taxels on compliant hydroelastic
     shapes. Both sensing shapes and readable counterpart shapes must have texture SDFs, hydroelastic
     contact enabled, and zero contact margin, and the active Newton solver must use Newton's
     collision pipeline.

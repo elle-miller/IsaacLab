@@ -49,7 +49,7 @@ def _make_pad_taxels(grid_res: int = 8, masked: bool = False) -> tuple[np.ndarra
     gx, gy = np.meshgrid(xs, ys, indexing="ij")
     mask = np.ones((grid_res, grid_res), dtype=bool)
     if masked:
-        # Leave the top-left 2x2 pooling block completely off-skin to verify valid_map=False handling.
+        # Leave the top-left 2x2 pooling block completely off-pad to verify valid_map=False handling.
         mask[:2, :2] = False
     points = np.stack(
         [gx[mask], gy[mask], np.full(int(mask.sum()), 0.5 * PAD_SIZE[2], dtype=np.float32)],
@@ -233,7 +233,7 @@ def test_tactile_sensor_multi_env_contact_pooling_and_reset(device: str, use_cud
         assert tuple(data.valid_map.shape) == (2, 1, 4, 4)
         assert torch.all(data.deformation.torch == 0.0)
         assert torch.all(data.valid.torch)
-        # Off-skin top-left 2x2 block has valid_map == False; all other pooled pixels are True.
+        # Off-pad top-left 2x2 block has valid_map == False; all other pooled pixels are True.
         assert not bool(data.valid_map.torch[0, 0, 0, 0].item())
         assert bool(data.valid_map.torch[0, 0, 2, 2].item())
 

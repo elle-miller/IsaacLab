@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 class TactileSensorCfg(SensorBaseCfg):
     """Configuration for the Newton hydroelastic tactile sensor.
 
-    Wraps :class:`newton.sensors.SensorTactile`, which reports normal skin deformation [m] at a
+    Wraps :class:`newton.sensors.SensorTactile`, which reports normal surface deformation [m] at a
     set of taxels on compliant hydroelastic shapes, and adds Isaac Lab shape-regex selection,
     status-derived validity masks, and optional 2D max-pooled deformation maps. Sensing and
     counterpart shapes must have texture SDFs, hydroelastic contact enabled, and zero contact

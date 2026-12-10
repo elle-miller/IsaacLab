@@ -29,7 +29,7 @@ class TactileSensorData:
 
     @property
     def deformation(self) -> ProxyArray:
-        """Normal skin deformation [m] at each taxel.
+        """Normal surface deformation [m] at each taxel.
 
         Shape is ``(N, S, T)``, dtype ``wp.float32``, where ``N`` is the number of environments,
         ``S`` is the number of sensing shapes per environment, and ``T`` is the number of taxels.
@@ -58,7 +58,7 @@ class TactileSensorData:
         """2D normal deformation map [m], optionally max-pooled over valid taxels.
 
         Shape is ``(N, S, H_out, W_out)``, dtype ``wp.float32``, or ``None`` when
-        :attr:`TactileSensorCfg.grid_shape` is not configured. Off-skin and invalid pixels are 0.
+        :attr:`TactileSensorCfg.grid_shape` is not configured. Off-pad and invalid pixels are 0.
         """
         return self._deformation_map_ta
 
@@ -68,7 +68,7 @@ class TactileSensorData:
 
         Shape is ``(N, S, H_out, W_out)``, dtype ``wp.bool``, or ``None`` when
         :attr:`TactileSensorCfg.grid_shape` is not configured. True when at least one valid
-        on-skin taxel falls in the output pixel's pooling window.
+        on-pad taxel falls in the output pixel's pooling window.
         """
         return self._valid_map_ta
 
