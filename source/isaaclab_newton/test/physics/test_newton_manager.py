@@ -8,6 +8,7 @@ queries."""
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import logging
 import threading
@@ -24,6 +25,7 @@ import warp as wp
 from isaaclab_newton.envs.mdp import solver_fault
 from isaaclab_newton.physics import (
     FeatherstoneSolverCfg,
+    HydroelasticSDFCfg,
     KaminoPADMMSolverCfg,
     MJWarpSolver,
     MJWarpSolverCfg,
@@ -48,6 +50,7 @@ from isaaclab_newton.renderers.newton_warp_renderer import NewtonWarpRenderer
 from isaaclab_newton.test.fixtures.mock_newton import backend_stub
 from newton import ModelFlags
 from newton.actuators import ActuatorControlPID
+from newton.geometry import HydroelasticSDF
 from newton.sensors import SensorContact
 from newton.solvers import SolverBase, SolverImplicitMPM, SolverKamino, SolverMuJoCo, SolverVBD
 
@@ -170,16 +173,19 @@ def test_collision_cfg_leaves_max_triangle_pairs_to_newton():
 
 def test_hydroelastic_sdf_cfg_matches_newton_config():
     """HydroelasticSDFCfg must match Newton's HydroelasticSDF.Config fields and defaults."""
-    import dataclasses
-
-    from isaaclab_newton.physics import HydroelasticSDFCfg
-    from newton.geometry import HydroelasticSDF
-
     lab_fields = {f.name: getattr(HydroelasticSDFCfg(), f.name) for f in dataclasses.fields(HydroelasticSDFCfg)}
     newton_fields = {
         f.name: getattr(HydroelasticSDF.Config(), f.name) for f in dataclasses.fields(HydroelasticSDF.Config)
     }
     assert lab_fields == newton_fields
+
+    # Original positional order must remain backward-compatible.
+    pos_cfg = HydroelasticSDFCfg(False, 0.5, False, True, True)
+    assert pos_cfg.reduce_contacts is False
+    assert pos_cfg.buffer_fraction == 0.5
+    assert pos_cfg.normal_matching is False
+    assert pos_cfg.anchor_contact is True
+    assert pos_cfg.output_contact_surface is True
 
     args = NewtonCollisionPipelineCfg(
         sdf_hydroelastic_config=HydroelasticSDFCfg(output_contact_surface=True, mc_edge_clamp_min=0.0)

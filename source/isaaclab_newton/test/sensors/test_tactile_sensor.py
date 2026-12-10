@@ -10,13 +10,18 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg
+import warp as wp
+from isaaclab_newton.physics import HydroelasticSDFCfg, MJWarpSolverCfg, NewtonCfg, NewtonCollisionPipelineCfg
 from isaaclab_newton.sensors import TactileSensor, TactileSensorCfg
+from isaaclab_newton.sensors.tactile_sensor.tactile_sensor_kernels import (
+    make_copy_from_newton_kernel,
+    make_pool_deformation_map_kernel,
+)
 from isaaclab_newton.sim.schemas import NewtonCollisionCfg, NewtonSDFCollisionCfg
 from newton.sensors import SensorTactile
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
+from isaaclab.assets import RigidObjectCfg
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.sim import build_simulation_context
 from isaaclab.sim.schemas import UsdPhysicsCollisionCfg, UsdPhysicsRigidBodyCfg
@@ -67,7 +72,11 @@ def _make_sim_cfg(
         device=device,
         physics=NewtonCfg(
             solver_cfg=MJWarpSolverCfg(use_mujoco_contacts=use_mujoco_contacts),
-            collision_cfg=None if use_mujoco_contacts else NewtonCollisionPipelineCfg(),
+            collision_cfg=(
+                None
+                if use_mujoco_contacts
+                else NewtonCollisionPipelineCfg(sdf_hydroelastic_config=HydroelasticSDFCfg())
+            ),
             num_substeps=2,
             use_cuda_graph=use_cuda_graph,
         ),
@@ -76,9 +85,8 @@ def _make_sim_cfg(
 
 @configclass
 class TactileTestSceneCfg(InteractiveSceneCfg):
-    """Scene with a fixed compliant pad and two rigid indenters."""
+    """Scene with a fixed compliant pad and optional rigid indenters."""
 
-    ground: AssetBaseCfg = AssetBaseCfg(prim_path="/World/defaultGroundPlane", spawn=sim_utils.GroundPlaneCfg())
     pad: RigidObjectCfg = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Pad",
         spawn=sim_utils.MeshCuboidCfg(
@@ -107,7 +115,6 @@ def test_tactile_sensor_cfg_validation():
     """Verify TactileSensorCfg catches malformed shapes, regexes, and grid/pooling parameters."""
     pts, nrm, mask = _make_pad_taxels(grid_res=4)
 
-    # Valid config passes.
     TactileSensorCfg(
         prim_path="{ENV_REGEX_NS}/Pad/.*",
         taxel_points=pts,
@@ -117,7 +124,6 @@ def test_tactile_sensor_cfg_validation():
         pool_size=2,
     ).validate_config()
 
-    # Relative regex rejected.
     with pytest.raises(ValueError, match="absolute path regexes"):
         TactileSensorCfg(
             prim_path="{ENV_REGEX_NS}/Pad/.*",
@@ -126,7 +132,6 @@ def test_tactile_sensor_cfg_validation():
             taxel_normals=nrm,
         ).validate_config()
 
-    # Mismatched normal shape rejected.
     with pytest.raises(ValueError, match="taxel_normals must match"):
         TactileSensorCfg(
             prim_path="{ENV_REGEX_NS}/Pad/.*",
@@ -134,7 +139,6 @@ def test_tactile_sensor_cfg_validation():
             taxel_normals=nrm[:-1],
         ).validate_config()
 
-    # Partial grid config rejected.
     with pytest.raises(ValueError, match="both be set or both be None"):
         TactileSensorCfg(
             prim_path="{ENV_REGEX_NS}/Pad/.*",
@@ -143,7 +147,6 @@ def test_tactile_sensor_cfg_validation():
             grid_shape=(4, 4),
         ).validate_config()
 
-    # Non-divisible pool_size rejected.
     with pytest.raises(ValueError, match="must divide grid_shape"):
         TactileSensorCfg(
             prim_path="{ENV_REGEX_NS}/Pad/.*",
@@ -154,7 +157,25 @@ def test_tactile_sensor_cfg_validation():
             pool_size=3,
         ).validate_config()
 
-    # Active mask count mismatch rejected.
+    for bad_pool in (2.0, True, 0):
+        with pytest.raises(ValueError, match="positive integer"):
+            TactileSensorCfg(
+                prim_path="{ENV_REGEX_NS}/Pad/.*",
+                taxel_points=pts,
+                taxel_normals=nrm,
+                pool_size=bad_pool,  # type: ignore[arg-type]
+            ).validate_config()
+
+    for bad_shape in ((4.0, 4), (True, 4)):
+        with pytest.raises(ValueError, match="pair of positive integers"):
+            TactileSensorCfg(
+                prim_path="{ENV_REGEX_NS}/Pad/.*",
+                taxel_points=pts,
+                taxel_normals=nrm,
+                grid_shape=bad_shape,  # type: ignore[arg-type]
+                grid_mask=mask,
+            ).validate_config()
+
     bad_mask = mask.copy()
     bad_mask[0, 0] = False
     with pytest.raises(ValueError, match="must equal taxel_count"):
@@ -165,6 +186,105 @@ def test_tactile_sensor_cfg_validation():
             grid_shape=(4, 4),
             grid_mask=bad_mask,
         ).validate_config()
+
+
+@pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
+@pytest.mark.parametrize("accept_geometric_miss", [True, False])
+def test_tactile_sensor_pooling_and_status_filtering(device: str, accept_geometric_miss: bool):
+    """Verify per-window 2D pooling, off-pad masking, and status-flag validity filtering."""
+    status_enum = SensorTactile.Status
+    invalid_flags = status_enum.NO_REFERENCE | status_enum.UNRESOLVED | status_enum.DEPTH_LIMIT
+    if not accept_geometric_miss:
+        invalid_flags |= status_enum.GEOMETRIC_MISS
+    invalid_mask = int(invalid_flags)
+
+    # 4x4 grid pooled 2x2 -> 2x2 output:
+    # (0,0): all off-pad -> deformation_map=0.0, valid_map=False
+    # (0,1): one HIT (0.004) + one NO_REFERENCE (0.099) -> 0.004, True
+    # (1,0): one GEOMETRIC_MISS (0.006) + one DEPTH_LIMIT (0.088) -> depends on accept_geometric_miss
+    # (1,1): two HITs (0.002, 0.007) + one UNRESOLVED (0.095) -> 0.007, True
+    grid_mask = np.array(
+        [
+            [False, False, True, True],
+            [False, False, False, False],
+            [True, True, True, True],
+            [False, False, True, False],
+        ],
+        dtype=bool,
+    )
+    taxel_count = int(grid_mask.sum())
+    grid_to_taxel = np.full((4, 4), -1, dtype=np.int32)
+    grid_to_taxel[grid_mask] = np.arange(taxel_count, dtype=np.int32)
+
+    raw_deform = np.array([[0.004, 0.099, 0.006, 0.088, 0.002, 0.095, 0.007]], dtype=np.float32)
+    raw_status = np.array(
+        [
+            [
+                int(status_enum.HIT),
+                int(status_enum.NO_REFERENCE),
+                int(status_enum.GEOMETRIC_MISS),
+                int(status_enum.DEPTH_LIMIT),
+                int(status_enum.HIT),
+                int(status_enum.UNRESOLVED),
+                int(status_enum.HIT),
+            ]
+        ],
+        dtype=np.int32,
+    )
+
+    env_mask = wp.ones(1, dtype=wp.bool, device=device)
+    deform = wp.zeros((1, 1, taxel_count), dtype=wp.float32, device=device)
+    status = wp.zeros((1, 1, taxel_count), dtype=wp.int32, device=device)
+    valid = wp.zeros((1, 1, taxel_count), dtype=wp.bool, device=device)
+    deform_map = wp.zeros((1, 1, 2, 2), dtype=wp.float32, device=device)
+    valid_map = wp.zeros((1, 1, 2, 2), dtype=wp.bool, device=device)
+
+    wp.launch(
+        make_copy_from_newton_kernel(),
+        dim=(1, 1, taxel_count),
+        inputs=[
+            env_mask,
+            1,
+            invalid_mask,
+            wp.array(raw_deform, dtype=wp.float32, device=device),
+            wp.array(raw_status, dtype=wp.int32, device=device),
+        ],
+        outputs=[deform, status, valid],
+        device=device,
+    )
+    wp.launch(
+        make_pool_deformation_map_kernel(),
+        dim=(1, 1, 2, 2),
+        inputs=[
+            env_mask,
+            2,
+            wp.array(grid_to_taxel, dtype=wp.int32, device=device),
+            deform,
+            valid,
+        ],
+        outputs=[deform_map, valid_map],
+        device=device,
+    )
+
+    expected_valid = np.array([True, False, accept_geometric_miss, False, True, False, True], dtype=bool)
+    expected_map = np.array(
+        [
+            [0.0, 0.004],
+            [0.006 if accept_geometric_miss else 0.0, 0.007],
+        ],
+        dtype=np.float32,
+    )
+    expected_valid_map = np.array(
+        [
+            [False, True],
+            [accept_geometric_miss, True],
+        ],
+        dtype=bool,
+    )
+
+    np.testing.assert_array_equal(valid.numpy()[0, 0], expected_valid)
+    np.testing.assert_allclose(deform_map.numpy()[0, 0], expected_map, atol=1e-7)
+    np.testing.assert_array_equal(valid_map.numpy()[0, 0], expected_valid_map)
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
@@ -186,6 +306,33 @@ def test_tactile_sensor_requires_newton_collision_pipeline(device: str):
         _ = InteractiveScene(scene_cfg)
         with pytest.raises(RuntimeError, match="collision pipeline"):
             sim.reset()
+
+
+@pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
+def test_tactile_sensor_rejects_uneven_world_coverage_without_orphan(device: str):
+    """Uneven per-environment shape matching fails cleanly and unregisters the native sensor."""
+    pts = np.array([[0.0, 0.0, 0.011]], dtype=np.float32)
+    nrm = np.array([[0.0, 0.0, 1.0]], dtype=np.float32)
+    sim_cfg = _make_sim_cfg(device, use_cuda_graph=False)
+
+    with build_simulation_context(sim_cfg=sim_cfg) as sim:
+        scene_cfg = TactileTestSceneCfg(
+            num_envs=2,
+            env_spacing=0.3,
+            tactile=TactileSensorCfg(
+                prim_path="{ENV_REGEX_NS}/Pad/.*",
+                sensor_shape_prim_expr=["/World/envs/env_0/Pad/.*", "/World/envs/env_0/IndenterA/.*"],
+                taxel_points=pts,
+                taxel_normals=nrm,
+            ),
+        )
+        scene = InteractiveScene(scene_cfg)
+        with pytest.raises(RuntimeError, match="cover every environment equally"):
+            sim.reset()
+
+        sensor: TactileSensor = scene["tactile"]
+        assert sensor._tactile_view is None
+        assert len(sensor._backend_manager.backend.tactile_sensors) == 0
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
@@ -217,10 +364,12 @@ def test_tactile_sensor_multi_env_contact_pooling_and_reset(device: str, use_cud
 
         assert sensor.num_sensors == 1
         assert sensor.num_taxels == len(pts)
-        assert len(sensor.sensor_names) == 1
-        assert len(sensor.counterpart_names) == 1
-        indices, names = sensor.find_sensors(".*")
-        assert indices == [0] and names == sensor.sensor_names
+        assert sensor.sensor_names == ["mesh"]
+        assert sensor.counterpart_names == ["mesh"]
+        assert sensor.find_sensors("mesh") == ([0], ["mesh"])
+        names_copy = sensor.sensor_names
+        names_copy.append("mutated")
+        assert sensor.find_sensors(".*") == ([0], ["mesh"])
 
         # Initially separated in both environments -> zero deformation, no HIT status.
         sim.step()
@@ -260,13 +409,16 @@ def test_tactile_sensor_multi_env_contact_pooling_and_reset(device: str, use_cud
         assert torch.all(deform[1, 0] == 0.0)
         assert torch.all(status[1, 0] == 0)
 
-        # Max-pooled deformation_map matches exact max over valid taxels and preserves peak.
-        assert float(deform_map[0, 0].max().item()) == pytest.approx(env0_peak, abs=1e-7)
+        # Verify every individual 2x2 pooling window against an independent reference computation.
+        full_grid = np.zeros((8, 8), dtype=np.float32)
+        full_grid[mask] = deform[0, 0].cpu().numpy()
+        expected_map = full_grid.reshape(4, 2, 4, 2).max(axis=(1, 3))
+        np.testing.assert_allclose(deform_map[0, 0].cpu().numpy(), expected_map, atol=1e-7)
         assert float(deform_map[0, 0, 0, 0].item()) == 0.0
         assert torch.all(deform_map[1, 0] == 0.0)
 
-        # Partial reset clears only env 0 without disturbing env 1 (and vice versa).
-        # First swap indentation to env 1 via kinematic sim.forward() (no sim.step!) to also verify forward refresh.
+        # Indent both environments via kinematic sim.forward() (no sim.step), then reset only env 0
+        # and confirm env 0 clears while env 1 retains its readings.
         pose[0, 2] = 0.069
         pose[1, 2] = 0.069
         indenter.write_root_pose_to_sim_index(root_pose=pose)

@@ -34,18 +34,33 @@ class HydroelasticSDFCfg:
     Defaults to ``True`` (same as Newton's default).
     """
 
-    pre_prune_contacts: bool = True
-    """Whether to perform local-first face compaction during generation.
-
-    Only active when :attr:`reduce_contacts` is True. Defaults to ``True``.
-    """
-
     buffer_fraction: float = 1.0
     """Fraction applied to default hydroelastic buffer estimates. Range: (0, 1].
 
     Lower values reduce memory usage but may cause overflows in dense scenes.
     Overflows are bounds-safe and emit warnings; increase this value when warnings appear.
     Defaults to ``1.0``.
+    """
+
+    normal_matching: bool = True
+    """Whether to rotate reduced contact normals to align with the aggregate force direction.
+
+    Only active when :attr:`reduce_contacts` is True. Defaults to ``True``.
+    """
+
+    anchor_contact: bool = False
+    """Whether to add an anchor contact at the center of pressure for each normal bin.
+
+    Only active when :attr:`reduce_contacts` is True. Defaults to ``False``.
+    """
+
+    output_contact_surface: bool = False
+    """Whether to output hydroelastic contact surface vertices for visualization. Defaults to ``False``."""
+
+    pre_prune_contacts: bool = True
+    """Whether to perform local-first face compaction during generation.
+
+    Only active when :attr:`reduce_contacts` is True. Defaults to ``True``.
     """
 
     buffer_mult_broad: int = 1
@@ -71,21 +86,6 @@ class HydroelasticSDFCfg:
 
     grid_size: int = 256 * 8 * 128
     """Grid size for contact handling. Defaults to ``262144``."""
-
-    output_contact_surface: bool = False
-    """Whether to output hydroelastic contact surface vertices for visualization. Defaults to ``False``."""
-
-    normal_matching: bool = True
-    """Whether to rotate reduced contact normals to align with the aggregate force direction.
-
-    Only active when :attr:`reduce_contacts` is True. Defaults to ``True``.
-    """
-
-    anchor_contact: bool = False
-    """Whether to add an anchor contact at the center of pressure for each normal bin.
-
-    Only active when :attr:`reduce_contacts` is True. Defaults to ``False``.
-    """
 
     moment_matching: bool = False
     """Whether to adjust per-contact friction scales to preserve maximum friction moment per normal bin.

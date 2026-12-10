@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import MISSING
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -28,8 +29,7 @@ class TactileSensorCfg(SensorBaseCfg):
     Wraps :class:`newton.sensors.SensorTactile`, which reports normal surface deformation [m] at a
     set of taxels on compliant hydroelastic shapes, and adds Isaac Lab shape-regex selection,
     status-derived validity masks, and optional 2D max-pooled deformation maps. Sensing and
-    counterpart shapes must have texture SDFs, hydroelastic contact enabled, and zero contact
-    margin.
+    counterpart shapes must have SDFs, hydroelastic contact enabled, and zero contact margin.
     """
 
     class_type: type[TactileSensor] | str = "{DIR}.tactile_sensor:TactileSensor"
@@ -48,10 +48,10 @@ class TactileSensorCfg(SensorBaseCfg):
     is read. Expressions are whole-path Python regular expressions and may contain ``{ENV_REGEX_NS}``.
     """
 
-    taxel_points: Any = MISSING
+    taxel_points: np.ndarray | Sequence[Sequence[float]] = MISSING
     """Taxel positions in the sensing shape's local frame [m], shape ``(taxel_count, 3)``."""
 
-    taxel_normals: Any = MISSING
+    taxel_normals: np.ndarray | Sequence[Sequence[float]] = MISSING
     """Outward taxel normals in the sensing shape's local frame, shape ``(taxel_count, 3)``."""
 
     max_depth: float | None = None
@@ -79,7 +79,7 @@ class TactileSensorCfg(SensorBaseCfg):
     and :attr:`TactileSensorData.valid_map` are populated on every update.
     """
 
-    grid_mask: Any = None
+    grid_mask: np.ndarray | Sequence[Sequence[bool]] | None = None
     """Optional boolean mask of shape :attr:`grid_shape` selecting which grid pixels are taxels.
 
     ``int(np.count_nonzero(grid_mask))`` must equal ``len(taxel_points)``; taxels map to True pixels
@@ -115,14 +115,16 @@ class TactileSensorCfg(SensorBaseCfg):
         if normals.shape != points.shape:
             raise ValueError(f"taxel_normals must match taxel_points shape {points.shape}; got {normals.shape}.")
 
-        if self.pool_size < 1:
-            raise ValueError(f"pool_size must be >= 1; got {self.pool_size}.")
+        if isinstance(self.pool_size, bool) or not isinstance(self.pool_size, int) or self.pool_size < 1:
+            raise ValueError(f"pool_size must be a positive integer; got {self.pool_size!r}.")
 
         if (self.grid_shape is None) != (self.grid_mask is None):
             raise ValueError("grid_shape and grid_mask must either both be set or both be None.")
 
         if self.grid_shape is not None:
-            if len(self.grid_shape) != 2 or self.grid_shape[0] <= 0 or self.grid_shape[1] <= 0:
+            if len(self.grid_shape) != 2 or any(
+                isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0 for dim in self.grid_shape
+            ):
                 raise ValueError(f"grid_shape must be a pair of positive integers; got {self.grid_shape!r}.")
             height, width = self.grid_shape
             if height % self.pool_size != 0 or width % self.pool_size != 0:

@@ -822,6 +822,12 @@ class NewtonBackend:
         self.invalidate_graph()
         return sensor
 
+    def remove_tactile_sensor(self, sensor: SensorTactile) -> None:
+        """Unregister a hydroelastic tactile sensor from per-step updates."""
+        if sensor in self.tactile_sensors:
+            self.tactile_sensors.remove(sensor)
+            self.invalidate_graph()
+
     def handles_decimation(self) -> bool:
         """Whether one :meth:`step` runs decimation without skipping actions or Lab actuator updates."""
         return self.handles_actions or (self.actuators_active and not self.lab_actuators_active)

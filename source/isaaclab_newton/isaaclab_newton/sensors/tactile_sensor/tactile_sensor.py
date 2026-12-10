@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import warp as wp
@@ -21,10 +21,10 @@ from isaaclab.sensors.sensor_base import SensorBase
 
 from .tactile_sensor_data import TactileSensorData
 from .tactile_sensor_kernels import (
-    copy_from_newton_kernel,
-    pool_deformation_map_kernel,
-    reset_tactile_map_kernel,
-    reset_tactile_sensor_kernel,
+    make_copy_from_newton_kernel,
+    make_pool_deformation_map_kernel,
+    make_reset_tactile_map_kernel,
+    make_reset_tactile_sensor_kernel,
 )
 
 if TYPE_CHECKING:
@@ -37,7 +37,7 @@ class TactileSensor(SensorBase):
     """Hydroelastic tactile sensor wrapping :class:`newton.sensors.SensorTactile`.
 
     Measures normal surface deformation [m] at a configured set of taxels on compliant hydroelastic
-    shapes. Both sensing shapes and readable counterpart shapes must have texture SDFs, hydroelastic
+    shapes. Both sensing shapes and readable counterpart shapes must have SDFs, hydroelastic
     contact enabled, and zero contact margin, and the active Newton solver must use Newton's
     collision pipeline.
     """
@@ -45,9 +45,9 @@ class TactileSensor(SensorBase):
     cfg: TactileSensorCfg
     """The configuration parameters."""
 
-    __backend_name__: str = "newton"
+    __backend_name__: ClassVar[str] = "newton"
 
-    def __init__(self, cfg: TactileSensorCfg):
+    def __init__(self, cfg: TactileSensorCfg) -> None:
         """Initialize the tactile sensor.
 
         Args:
@@ -65,6 +65,10 @@ class TactileSensor(SensorBase):
         self._static_valid_map: wp.array | None = None
         self._map_shape: tuple[int, int] | None = None
         self._init_error: str | None = None
+        self._copy_kernel: wp.Kernel | None = None
+        self._reset_kernel: wp.Kernel | None = None
+        self._pool_kernel: wp.Kernel | None = None
+        self._reset_map_kernel: wp.Kernel | None = None
 
         status = NewtonTactileSensor.Status
         invalid_flags = status.NO_REFERENCE | status.UNRESOLVED | status.DEPTH_LIMIT
@@ -110,12 +114,12 @@ class TactileSensor(SensorBase):
     @property
     def sensor_names(self) -> list[str]:
         """Ordered leaf names of the sensing shapes in one environment."""
-        return self._sensor_names
+        return list(self._sensor_names)
 
     @property
     def counterpart_names(self) -> list[str]:
         """Ordered leaf names of readable counterpart shapes for the first sensing shape."""
-        return self._counterpart_names
+        return list(self._counterpart_names)
 
     @property
     def tactile_view(self) -> NewtonTactileSensor:
@@ -147,7 +151,7 @@ class TactileSensor(SensorBase):
             )
         return string_utils.resolve_matching_names(name_keys, self._sensor_names, preserve_order)
 
-    def reset(self, env_ids: Sequence[int] | None = None, env_mask: wp.array | None = None):
+    def reset(self, env_ids: Sequence[int] | None = None, env_mask: wp.array | None = None) -> None:
         """Reset sensor timers and clear deformation/status buffers for the selected environments."""
         if self._data._deformation is None:
             return
@@ -155,7 +159,7 @@ class TactileSensor(SensorBase):
         super().reset(None, env_mask)
 
         wp.launch(
-            reset_tactile_sensor_kernel,
+            self._reset_kernel,
             dim=(self._num_envs, self._num_sensors, self._num_taxels),
             inputs=[
                 env_mask,
@@ -167,7 +171,7 @@ class TactileSensor(SensorBase):
         )
         if self._map_shape is not None:
             wp.launch(
-                reset_tactile_map_kernel,
+                self._reset_map_kernel,
                 dim=(self._num_envs, self._num_sensors, *self._map_shape),
                 inputs=[
                     env_mask,
@@ -182,7 +186,7 @@ class TactileSensor(SensorBase):
     Implementation
     """
 
-    def _initialize_impl(self):
+    def _initialize_impl(self) -> None:
         """PHYSICS_READY callback: schedule Newton ``SensorTactile`` binding once the collision pipeline exists."""
         super()._initialize_impl()
 
@@ -210,8 +214,9 @@ class TactileSensor(SensorBase):
         points = np.asarray(self.cfg.taxel_points, dtype=np.float32)
         normals = np.asarray(self.cfg.taxel_normals, dtype=np.float32)
 
+        native_sensor: NewtonTactileSensor | None = None
         try:
-            self._tactile_view = self._backend_manager.add_tactile_sensor(
+            native_sensor = self._backend_manager.add_tactile_sensor(
                 shape_names_expr=shape_exprs,
                 taxel_points=points,
                 taxel_normals=normals,
@@ -221,9 +226,21 @@ class TactileSensor(SensorBase):
                 reference_search=self.cfg.reference_search,
                 verbose=self.cfg.verbose,
             )
+            self._tactile_view = native_sensor
             self._create_buffers()
             self._init_error = None
         except Exception as err:
+            if native_sensor is not None:
+                self._backend_manager.remove_tactile_sensor(native_sensor)
+            self._tactile_view = None
+            self._grid_to_taxel = None
+            self._static_valid_map = None
+            self._map_shape = None
+            self._num_sensors = 0
+            self._num_taxels = 0
+            self._sensor_names = []
+            self._counterpart_names = []
+            self._data.clear()
             self._init_error = (
                 f"failed to initialize tactile sensor for prim path '{self.cfg.prim_path}'"
                 f" with sensor shape expr '{self.cfg.sensor_shape_prim_expr}': {err}"
@@ -238,18 +255,32 @@ class TactileSensor(SensorBase):
                 "Number of tactile sensing shapes is not an integer multiple of the number of environments. "
                 f"Received {total_sensor_count} sensors across {self._num_envs} environments."
             )
-        self._num_sensors = total_sensor_count // self._num_envs
-        if self._num_sensors == 0:
+        num_sensors = total_sensor_count // self._num_envs
+        if num_sensors == 0:
             raise RuntimeError(
                 "Tactile sensor matched zero sensing shapes. Check 'prim_path' or 'sensor_shape_prim_expr'."
             )
-        self._num_taxels = view.taxel_count
 
         model = self._backend_manager.backend.model
+        sensing_worlds = np.asarray(model.shape_world.numpy(), dtype=np.int32)[view.sensing_indices]
+        expected_worlds = np.repeat(np.arange(self._num_envs, dtype=np.int32), num_sensors)
+        if not np.array_equal(sensing_worlds, expected_worlds):
+            raise RuntimeError(
+                "Tactile sensing shapes must cover every environment equally in world order "
+                f"(expected {num_sensors} shapes per environment for worlds 0..{self._num_envs - 1}; "
+                f"got worlds {sensing_worlds.tolist()})."
+            )
+
+        self._num_sensors = num_sensors
+        self._num_taxels = view.taxel_count
+
         shape_labels = list(model.shape_label)
         self._sensor_names = [shape_labels[i].split("/")[-1] for i in view.sensing_indices[: self._num_sensors]]
         row0 = view.counterpart_indices[0] if view.counterpart_indices else []
         self._counterpart_names = [shape_labels[i].split("/")[-1] for i in row0]
+
+        self._copy_kernel = make_copy_from_newton_kernel()
+        self._reset_kernel = make_reset_tactile_sensor_kernel()
 
         if self.cfg.grid_shape is not None:
             height, width = self.cfg.grid_shape
@@ -261,10 +292,14 @@ class TactileSensor(SensorBase):
             static_valid = mask.reshape(self._map_shape[0], pool, self._map_shape[1], pool).any(axis=(1, 3))
             self._grid_to_taxel = wp.array(grid_to_taxel, dtype=wp.int32, device=self._device)
             self._static_valid_map = wp.array(static_valid, dtype=wp.bool, device=self._device)
+            self._pool_kernel = make_pool_deformation_map_kernel()
+            self._reset_map_kernel = make_reset_tactile_map_kernel()
         else:
             self._map_shape = None
             self._grid_to_taxel = None
             self._static_valid_map = None
+            self._pool_kernel = None
+            self._reset_map_kernel = None
 
         self._data.create_buffers(
             self._num_envs,
@@ -275,7 +310,7 @@ class TactileSensor(SensorBase):
         )
         if self._map_shape is not None:
             wp.launch(
-                reset_tactile_map_kernel,
+                self._reset_map_kernel,
                 dim=(self._num_envs, self._num_sensors, *self._map_shape),
                 inputs=[
                     self._ALL_ENV_MASK,
@@ -291,7 +326,7 @@ class TactileSensor(SensorBase):
             f"num_taxels={self._num_taxels}, map_shape={self._map_shape}, device={self._device}"
         )
 
-    def _update_buffers_impl(self, env_mask: wp.array):
+    def _update_buffers_impl(self, env_mask: wp.array) -> None:
         """Copy tactile readings from Newton and update optional 2D pooled maps."""
         backend = self._backend_manager.backend
         if backend.sensors_timestamp != backend.timestamp:
@@ -299,7 +334,7 @@ class TactileSensor(SensorBase):
             self.tactile_view.update(backend.state_0)
 
         wp.launch(
-            copy_from_newton_kernel,
+            self._copy_kernel,
             dim=(self._num_envs, self._num_sensors, self._num_taxels),
             inputs=[
                 env_mask,
@@ -317,7 +352,7 @@ class TactileSensor(SensorBase):
         )
         if self._map_shape is not None:
             wp.launch(
-                pool_deformation_map_kernel,
+                self._pool_kernel,
                 dim=(self._num_envs, self._num_sensors, *self._map_shape),
                 inputs=[
                     env_mask,
@@ -337,7 +372,7 @@ class TactileSensor(SensorBase):
     Internal simulation callbacks
     """
 
-    def _invalidate_initialize_callback(self, event):
+    def _invalidate_initialize_callback(self, event) -> None:
         """Release the Newton sensor when its owning backend closes."""
         super()._invalidate_initialize_callback(event)
         self._backend_manager.unregister_solver_init_callback(self._bind_solver)
@@ -349,13 +384,4 @@ class TactileSensor(SensorBase):
         self._num_taxels = 0
         self._sensor_names = []
         self._counterpart_names = []
-        self._data._deformation = None
-        self._data._status = None
-        self._data._valid = None
-        self._data._deformation_map = None
-        self._data._valid_map = None
-        self._data._deformation_ta = None
-        self._data._status_ta = None
-        self._data._valid_ta = None
-        self._data._deformation_map_ta = None
-        self._data._valid_map_ta = None
+        self._data.clear()

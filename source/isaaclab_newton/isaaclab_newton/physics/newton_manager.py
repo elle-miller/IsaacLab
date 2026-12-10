@@ -762,3 +762,7 @@ class NewtonManager(PhysicsManager):
             reference_search=reference_search,
             verbose=verbose,
         )
+
+    def remove_tactile_sensor(self, sensor: SensorTactile) -> None:
+        """Unregister a hydroelastic tactile sensor; see :meth:`NewtonBackend.remove_tactile_sensor`."""
+        self.backend.remove_tactile_sensor(sensor)
