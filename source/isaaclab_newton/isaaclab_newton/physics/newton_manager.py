@@ -41,6 +41,8 @@ from .newton_builder import create_builder
 from .newton_scene_data import NewtonSceneDataBackend
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from isaaclab.assets import BaseArticulation
     from isaaclab.managers import ActionManager
     from isaaclab.renderers.base_renderer import VisualMaterialBatch
