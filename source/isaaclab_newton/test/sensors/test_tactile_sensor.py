@@ -309,8 +309,8 @@ def test_tactile_sensor_requires_newton_collision_pipeline(device: str):
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))
-def test_tactile_sensor_rejects_uneven_world_coverage_without_orphan(device: str):
-    """Uneven per-environment shape matching fails cleanly and unregisters the native sensor."""
+def test_tactile_sensor_rejects_uneven_world_coverage(device: str):
+    """Uneven per-environment shape matching fails before buffers are allocated."""
     pts = np.array([[0.0, 0.0, 0.011]], dtype=np.float32)
     nrm = np.array([[0.0, 0.0, 1.0]], dtype=np.float32)
     sim_cfg = _make_sim_cfg(device, use_cuda_graph=False)
@@ -326,13 +326,9 @@ def test_tactile_sensor_rejects_uneven_world_coverage_without_orphan(device: str
                 taxel_normals=nrm,
             ),
         )
-        scene = InteractiveScene(scene_cfg)
+        _ = InteractiveScene(scene_cfg)
         with pytest.raises(RuntimeError, match="cover every environment equally"):
             sim.reset()
-
-        sensor: TactileSensor = scene["tactile"]
-        assert sensor._tactile_view is None
-        assert len(sensor._backend_manager.backend.tactile_sensors) == 0
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CUDA))

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
@@ -64,7 +65,6 @@ class TactileSensor(SensorBase):
         self._grid_to_taxel: wp.array | None = None
         self._static_valid_map: wp.array | None = None
         self._map_shape: tuple[int, int] | None = None
-        self._init_error: str | None = None
         self._copy_kernel: wp.Kernel | None = None
         self._reset_kernel: wp.Kernel | None = None
         self._pool_kernel: wp.Kernel | None = None
@@ -142,13 +142,6 @@ class TactileSensor(SensorBase):
         Returns:
             A tuple ``(indices, names)`` of matching sensing shapes.
         """
-        if not self._sensor_names:
-            if self._init_error is not None:
-                raise ValueError(f"TactileSensor initialization failed: {self._init_error}")
-            raise ValueError(
-                "TactileSensor metadata is unavailable. Expected sensor names to be populated during"
-                " PHYSICS_READY initialization."
-            )
         return string_utils.resolve_matching_names(name_keys, self._sensor_names, preserve_order)
 
     def reset(self, env_ids: Sequence[int] | None = None, env_mask: wp.array | None = None) -> None:
@@ -196,66 +189,37 @@ class TactileSensor(SensorBase):
             self._backend_manager.register_solver_init_callback(self._bind_solver)
 
     def _bind_solver(self) -> None:
-        """Bind the native Newton tactile sensor after ``init_solver`` constructs the collision pipeline."""
+        """Construct the Newton tactile sensor once ``init_solver`` has built the collision pipeline."""
+        backend = self._backend_manager.backend
+        if backend.collision_pipeline is None:
+            raise NotImplementedError(
+                "Newton tactile sensors require Newton's collision pipeline with hydroelastic contact "
+                "(for example, MJWarpSolverCfg(use_mujoco_contacts=False))."
+            )
         clone_plan = self._sim.get_clone_plan()
         env_template = clone_plan.env_template if clone_plan is not None else DEFAULT_ENV_TEMPLATE
 
-        shape_exprs = (
-            [expand_env_regex_ns(expr, env_template) for expr in self.cfg.sensor_shape_prim_expr]
-            if self.cfg.sensor_shape_prim_expr
-            else expand_env_regex_ns(self.cfg.prim_path, env_template)
+        sensing = "|".join(
+            expand_env_regex_ns(expr, env_template) for expr in self.cfg.sensor_shape_prim_expr or [self.cfg.prim_path]
         )
-        counterpart_exprs = (
-            [expand_env_regex_ns(expr, env_template) for expr in self.cfg.filter_shape_prim_expr]
-            if self.cfg.filter_shape_prim_expr
-            else None
+        counterparts = "|".join(expand_env_regex_ns(expr, env_template) for expr in self.cfg.filter_shape_prim_expr)
+        self._tactile_view = NewtonTactileSensor(
+            backend.model,
+            backend.collision_pipeline,
+            re.compile(sensing),
+            np.asarray(self.cfg.taxel_points, dtype=np.float32),
+            np.asarray(self.cfg.taxel_normals, dtype=np.float32),
+            counterpart_shapes=re.compile(counterparts) if counterparts else None,
+            max_depth=self.cfg.max_depth,
+            tolerance=self.cfg.tolerance,
+            reference_search=self.cfg.reference_search,
+            verbose=self.cfg.verbose,
         )
-
-        points = np.asarray(self.cfg.taxel_points, dtype=np.float32)
-        normals = np.asarray(self.cfg.taxel_normals, dtype=np.float32)
-
-        native_sensor: NewtonTactileSensor | None = None
-        try:
-            native_sensor = self._backend_manager.add_tactile_sensor(
-                shape_names_expr=shape_exprs,
-                taxel_points=points,
-                taxel_normals=normals,
-                counterpart_shape_expr=counterpart_exprs,
-                max_depth=self.cfg.max_depth,
-                tolerance=self.cfg.tolerance,
-                reference_search=self.cfg.reference_search,
-                verbose=self.cfg.verbose,
-            )
-            self._tactile_view = native_sensor
-            self._create_buffers()
-            self._init_error = None
-        except Exception as err:
-            if native_sensor is not None:
-                self._backend_manager.remove_tactile_sensor(native_sensor)
-            self._tactile_view = None
-            self._grid_to_taxel = None
-            self._static_valid_map = None
-            self._map_shape = None
-            self._num_sensors = 0
-            self._num_taxels = 0
-            self._sensor_names = []
-            self._counterpart_names = []
-            self._data.clear()
-            self._init_error = (
-                f"failed to initialize tactile sensor for prim path '{self.cfg.prim_path}'"
-                f" with sensor shape expr '{self.cfg.sensor_shape_prim_expr}': {err}"
-            )
-            raise RuntimeError(self._init_error) from err
+        self._create_buffers()
 
     def _create_buffers(self) -> None:
         view = self.tactile_view
-        total_sensor_count = view.sensor_count
-        if total_sensor_count % self._num_envs != 0:
-            raise RuntimeError(
-                "Number of tactile sensing shapes is not an integer multiple of the number of environments. "
-                f"Received {total_sensor_count} sensors across {self._num_envs} environments."
-            )
-        num_sensors = total_sensor_count // self._num_envs
+        num_sensors = view.sensor_count // self._num_envs
         if num_sensors == 0:
             raise RuntimeError(
                 "Tactile sensor matched zero sensing shapes. Check 'prim_path' or 'sensor_shape_prim_expr'."
@@ -328,10 +292,7 @@ class TactileSensor(SensorBase):
 
     def _update_buffers_impl(self, env_mask: wp.array) -> None:
         """Copy tactile readings from Newton and update optional 2D pooled maps."""
-        backend = self._backend_manager.backend
-        if backend.sensors_timestamp != backend.timestamp:
-            # Supports kinematic-only workflows (e.g. write_root_pose + sim.forward without sim.step).
-            self.tactile_view.update(backend.state_0)
+        self.tactile_view.update(self._backend_manager.backend.state_0)
 
         wp.launch(
             self._copy_kernel,
